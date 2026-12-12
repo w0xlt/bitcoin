@@ -31,6 +31,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <future>
+#include <latch>
 #include <memory>
 #include <span>
 #include <thread>
@@ -170,6 +172,29 @@ void MinerTestingSetup::BuildChain(const uint256& root, int height, const unsign
         blocks.push_back(GoodBlock(root));
         BuildChain(blocks.back()->GetHash(), height - 1, invalid_rate, branch_rate, max_size, blocks);
     }
+}
+
+BOOST_AUTO_TEST_CASE(processnewblock_concurrent_duplicate)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    const auto block{GoodBlock(Params().GenesisBlock().GetHash())};
+
+    // Both callers should succeed, but only one should store the block.
+    std::latch start{2};
+    const auto submit = [&](bool& new_block) {
+        start.arrive_and_wait();
+        return chainman.ProcessNewBlock(block, /*force_processing=*/true, /*min_pow_checked=*/true, &new_block);
+    };
+    bool first_new{false}, second_new{false};
+    auto first{std::async(std::launch::async, [&] { return submit(first_new); })};
+    BOOST_CHECK(submit(second_new));
+    BOOST_CHECK(first.get());
+    BOOST_CHECK_NE(first_new, second_new);
+
+    LOCK(chainman.GetMutex());
+    BOOST_CHECK_EQUAL(chainman.ActiveTip()->GetBlockHash(), block->GetHash());
+    // The first block file should contain just genesis and one copy of the block.
+    BOOST_CHECK_EQUAL(chainman.m_blockman.GetBlockFileInfo(0)->nBlocks, 2U);
 }
 
 BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
