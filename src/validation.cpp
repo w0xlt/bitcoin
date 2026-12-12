@@ -5700,7 +5700,10 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
         const SnapshotMetadata& metadata,
         bool in_memory)
 {
+    AssertLockNotHeld(cs_main);
+    AssertLockNotHeld(m_block_write_mutex);
     uint256 base_blockhash = metadata.m_base_blockhash;
+    const auto au_data{GetParams().AssumeutxoForBlockhash(base_blockhash)};
 
     CBlockIndex* snapshot_start_block{};
 
@@ -5710,7 +5713,7 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
         if (this->CurrentChainstate().m_from_snapshot_blockhash) {
             return util::Error{Untranslated("Can't activate a snapshot-based chainstate more than once")};
         }
-        if (!GetParams().AssumeutxoForBlockhash(base_blockhash).has_value()) {
+        if (!au_data) {
             auto available_heights = GetParams().GetAvailableSnapshotHeights();
             std::string heights_formatted = util::Join(available_heights, ", ", [&](const auto& i) { return util::ToString(i); });
             return util::Error{Untranslated(strprintf("assumeutxo block hash in snapshot metadata not recognized (hash: %s). The following snapshot heights are available: %s",
@@ -5808,6 +5811,9 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
         return cleanup_bad_snapshot(Untranslated(strprintf("Population failed: %s", util::ErrorString(res).original)));
     }
 
+    // Keep the snapshot's transaction count and blockfile cursor selection
+    // from changing between choosing a block's file and indexing the block.
+    LOCK(m_block_write_mutex);
     LOCK(::cs_main);  // cs_main required for rest of snapshot activation.
 
     // Do a final check to ensure that the snapshot chainstate is actually a more
@@ -5824,6 +5830,7 @@ util::Result<CBlockIndex*> ChainstateManager::ActivateSnapshot(
         }
     }
 
+    snapshot_start_block->m_chain_tx_count = au_data->m_chain_tx_count;
     Chainstate& chainstate{AddChainstate(std::move(snapshot_chainstate))};
     m_blockman.m_snapshot_height = Assert(chainstate.SnapshotBase())->nHeight;
 
@@ -6056,7 +6063,6 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
 
     assert(index);
     assert(index == snapshot_start_block);
-    index->m_chain_tx_count = au_data.m_chain_tx_count;
 
     LogInfo("[snapshot] validated snapshot (%.2f MB)",
         coins_cache.DynamicMemoryUsage() / (1000 * 1000));
