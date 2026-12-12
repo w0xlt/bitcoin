@@ -173,6 +173,7 @@ BOOST_FIXTURE_TEST_CASE(index_unclean_shutdown, TestChain100Setup)
 
                 new_block = std::make_shared<CBlock>(block);
 
+                LOCK(m_node.chainman->m_block_write_mutex);
                 LOCK(cs_main);
                 BlockValidationState state;
                 BOOST_CHECK(CheckBlock(block, state, params.GetConsensus()));
