@@ -5,12 +5,14 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <clientversion.h>
+#include <kernel/notifications_interface.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
 #include <node/kernel_notifications.h>
 #include <script/solver.h>
 #include <primitives/block.h>
 #include <util/chaintype.h>
+#include <util/fs.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
@@ -58,6 +60,29 @@ BOOST_AUTO_TEST_CASE(blockmanager_find_block_pos)
     // add another 8 bytes for the second block's serialization header and we get 293 + 8 = 301
     FlatFilePos actual{blockman.WriteBlock(params->GenesisBlock(), 1)};
     BOOST_CHECK_EQUAL(actual.nPos, STORAGE_HEADER_BYTES + ::GetSerializeSize(TX_WITH_WITNESS(params->GenesisBlock())) + STORAGE_HEADER_BYTES);
+}
+
+BOOST_AUTO_TEST_CASE(blockmanager_write_failure)
+{
+    kernel::Notifications notifications;
+    BlockManager blockman{*Assert(m_node.shutdown_signal), {
+        .chainparams = Params(),
+        .blocks_dir = m_args.GetBlocksDirPath(),
+        .notifications = notifications,
+        .block_tree_db_params = DBParams{.path = {}, .cache_bytes = 0, .memory_only = true},
+    }};
+
+    // Make opening the block file for writing fail, even when running as root.
+    const auto path{blockman.GetBlockPosFilename({0, 0})};
+    BOOST_REQUIRE(fs::create_directory(path));
+    LOCK(::cs_main);
+    BOOST_CHECK(blockman.WriteBlock(Params().GenesisBlock(), 0).IsNull());
+    BOOST_CHECK_EQUAL(blockman.GetBlockFileInfo(0)->nBlocks, 0U);
+    BOOST_CHECK_EQUAL(blockman.CalculateCurrentUsage(), 0U);
+
+    // The failed write should not have consumed any space in the file.
+    BOOST_REQUIRE(fs::remove(path));
+    BOOST_CHECK_EQUAL(blockman.WriteBlock(Params().GenesisBlock(), 0).nPos, STORAGE_HEADER_BYTES);
 }
 
 BOOST_FIXTURE_TEST_CASE(blockmanager_scan_unlink_already_pruned_files, TestChain100Setup)

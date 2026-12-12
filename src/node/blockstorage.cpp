@@ -847,7 +847,7 @@ fs::path BlockManager::GetBlockPosFilename(const FlatFilePos& pos) const
     return m_block_file_seq.FileName(pos);
 }
 
-FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeight, uint64_t nTime)
+FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeight)
 {
     AssertLockHeld(::cs_main);
     const BlockfileType chain_type = BlockfileTypeForHeight(nHeight);
@@ -919,9 +919,6 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
         m_blockfile_cursors[chain_type] = BlockfileCursor{nFile};
     }
 
-    m_blockfile_info[nFile].AddBlock(nHeight, nTime);
-    m_blockfile_info[nFile].nSize += nAddSize;
-
     bool out_of_space;
     uint64_t bytes_allocated{m_block_file_seq.Allocate(pos, nAddSize, out_of_space)};
     if (out_of_space) {
@@ -932,7 +929,6 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
         m_check_for_pruning = true;
     }
 
-    m_dirty_fileinfo.insert(nFile);
     return pos;
 }
 
@@ -1149,12 +1145,19 @@ FlatFilePos BlockManager::WriteBlock(const CBlock& block, int nHeight)
 {
     AssertLockHeld(::cs_main);
     const unsigned int block_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)))};
-    FlatFilePos pos{FindNextBlockPos(block_size + STORAGE_HEADER_BYTES, nHeight, block.GetBlockTime())};
+    FlatFilePos pos{FindNextBlockPos(block_size + STORAGE_HEADER_BYTES, nHeight)};
     if (pos.IsNull()) {
         LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
         return FlatFilePos();
     }
-    return WriteBlockAt(block, pos, block_size);
+    pos = WriteBlockAt(block, pos, block_size);
+    if (pos.IsNull()) return {};
+
+    auto& info{m_blockfile_info[pos.nFile]};
+    info.AddBlock(nHeight, block.GetBlockTime());
+    info.nSize = pos.nPos + block_size;
+    m_dirty_fileinfo.insert(pos.nFile);
+    return pos;
 }
 
 FlatFilePos BlockManager::WriteBlockAt(const CBlock& block, FlatFilePos pos, unsigned int block_size) const
