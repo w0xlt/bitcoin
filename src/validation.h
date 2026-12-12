@@ -982,6 +982,9 @@ private:
         BlockValidationState& state,
         CBlockIndex** ppindex,
         bool min_pow_checked) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Record a block whose data is on disk and check for pruning. */
+    void FinishAcceptBlock(const CBlock& block, CBlockIndex* pindex, const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     friend Chainstate;
 
     /** Most recent headers presync progress update, for rate-limiting. */
@@ -1301,6 +1304,7 @@ public:
 
     /**
      * Sufficiently validate a block for disk storage (and store on disk).
+     * Keep m_block_write_mutex held while releasing cs_main for the file write.
      *
      * @param[in]   pblock          The block we want to process.
      * @param[in]   fRequested      Whether we requested this block from a

@@ -282,6 +282,10 @@ private:
         return std::max(normal.file_num, assumed.file_num);
     }
 
+    //! Exclude the file being written from pruning while cs_main is released.
+    //! With two blockfile cursors this need not be the highest-numbered file.
+    std::optional<int> m_blockfile_being_written GUARDED_BY(::cs_main);
+
     /** Global flag to indicate we should check to see if there are
      *  block/undo files that should be deleted.  Set on startup
      *  or if we allocate more file space when we're in prune mode

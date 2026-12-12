@@ -270,6 +270,7 @@ void BlockManager::AddUnlinkedBlock(CBlockIndex* block)
 void BlockManager::PruneOneBlockFile(const int fileNumber)
 {
     AssertLockHeld(cs_main);
+    assert(fileNumber != m_blockfile_being_written);
 
     for (auto& entry : m_block_index) {
         CBlockIndex* pindex = &entry.second;
@@ -316,6 +317,7 @@ void BlockManager::FindFilesToPruneManual(
 
     int count = 0;
     for (int fileNumber = 0; fileNumber < this->MaxBlockfileNum(); fileNumber++) {
+        if (fileNumber == m_blockfile_being_written) continue;
         const auto& fileinfo = m_blockfile_info[fileNumber];
         if (fileinfo.nSize == 0 || fileinfo.nHeightLast > (unsigned)last_block_can_prune || fileinfo.nHeightFirst < (unsigned)min_block_to_prune) {
             continue;
@@ -850,6 +852,7 @@ fs::path BlockManager::GetBlockPosFilename(const FlatFilePos& pos) const
 FlatFilePos BlockManager::FindNextBlockPos(const CBlock& block, unsigned int nHeight, unsigned int& block_size)
 {
     AssertLockHeld(::cs_main);
+    assert(!m_blockfile_being_written);
     block_size = static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)));
     const uint64_t nAddSize{block_size + STORAGE_HEADER_BYTES};
     const BlockfileType chain_type = BlockfileTypeForHeight(nHeight);

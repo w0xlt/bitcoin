@@ -2818,7 +2818,9 @@ bool Chainstate::FlushStateToDisk(
                     setFilesToPrune,
                     std::min(last_prune, nManualPruneHeight),
                     *this);
-            } else {
+            } else if (!m_blockman.m_blockfile_being_written) {
+                // Leave automatic pruning pending until the file size includes
+                // the block being written and the file can be pruned again.
                 LOG_TIME_MILLIS_WITH_CATEGORY("find files to prune", BCLog::BENCH);
 
                 m_blockman.FindFilesToPrune(setFilesToPrune, last_prune, *this, m_chainman);
@@ -4391,7 +4393,6 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 {
     AssertLockNotHeld(cs_main);
     LOCK(m_block_write_mutex);
-    LOCK(GetMutex());
 
     const CBlock& block = *pblock;
 
@@ -4400,81 +4401,123 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     CBlockIndex *pindexDummy = nullptr;
     CBlockIndex *&pindex = ppindex ? *ppindex : pindexDummy;
 
-    bool accepted_header{AcceptBlockHeader(block, state, &pindex, min_pow_checked)};
-    CheckBlockIndex();
-
-    if (!accepted_header)
-        return false;
-
-    // Check all requested blocks that we do not already have for validity and
-    // save them to disk. Skip processing of unrequested blocks as an anti-DoS
-    // measure, unless the blocks have more work than the active chain tip, and
-    // aren't too far ahead of it, so are likely to be attached soon.
-    bool fAlreadyHave = pindex->nStatus & BLOCK_HAVE_DATA;
-    bool fHasMoreOrSameWork = (ActiveTip() ? pindex->nChainWork >= ActiveTip()->nChainWork : true);
-    // Blocks that are too out-of-order needlessly limit the effectiveness of
-    // pruning, because pruning will not delete block files that contain any
-    // blocks which are too close in height to the tip.  Apply this test
-    // regardless of whether pruning is enabled; it should generally be safe to
-    // not process unrequested blocks.
-    bool fTooFarAhead{pindex->nHeight > ActiveHeight() + int(MIN_BLOCKS_TO_KEEP)};
-
-    // TODO: Decouple this function from the block download logic by removing fRequested
-    // This requires some new chain data structure to efficiently look up if a
-    // block is in a chain leading to a candidate for best tip, despite not
-    // being such a candidate itself.
-    // Note that this would break the getblockfrompeer RPC
-
-    // TODO: deal better with return value and error conditions for duplicate
-    // and unrequested blocks.
-    if (fAlreadyHave) return true;
-    if (!fRequested) {  // If we didn't ask for it:
-        if (pindex->nTx != 0) return true;    // This is a previously-processed block that was pruned
-        if (!fHasMoreOrSameWork) return true; // Don't process less-work chains
-        if (fTooFarAhead) return true;        // Block height is too high
-
-        // Protect against DoS attacks from low-work chains.
-        // If our tip is behind, a peer could try to send us
-        // low-work blocks on a fake chain that we would never
-        // request; don't process these.
-        if (pindex->nChainWork < MinimumChainWork()) return true;
-    }
-
-    const CChainParams& params{GetParams()};
-
-    if (!CheckBlock(block, state, params.GetConsensus()) ||
-        !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
-        if (Assume(state.IsInvalid())) {
-            ActiveChainstate().InvalidBlockFound(pindex, state);
-        }
-        LogError("%s: %s\n", __func__, state.ToString());
-        return false;
-    }
-
-    // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
-    // (but if it does not build on our best tip, let the SendMessages loop relay it)
-    if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
-        m_options.signals->NewPoWValidBlock(pindex, pblock);
-    }
-
-    // Write block to history file
-    if (fNewBlock) *fNewBlock = true;
-    try {
-        FlatFilePos blockPos{};
-        if (dbp) {
-            blockPos = *dbp;
-            m_blockman.UpdateBlockInfo(block, pindex->nHeight, blockPos);
-        } else {
-            blockPos = m_blockman.WriteBlock(block, pindex->nHeight);
-            if (blockPos.IsNull()) {
-                state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
-                return false;
-            }
-        }
-        ReceivedBlockTransactions(block, pindex, blockPos);
-    } catch (const std::runtime_error& e) {
+    FlatFilePos pos;
+    unsigned int block_size;
+    const auto save_error = [&](const std::runtime_error& e) {
         return FatalError(GetNotifications(), state, strprintf(_("System error while saving block to disk: %s"), e.what()));
+    };
+    {
+        LOCK(GetMutex());
+        bool accepted_header{AcceptBlockHeader(block, state, &pindex, min_pow_checked)};
+        CheckBlockIndex();
+
+        if (!accepted_header)
+            return false;
+
+        // Check all requested blocks that we do not already have for validity and
+        // save them to disk. Skip processing of unrequested blocks as an anti-DoS
+        // measure, unless the blocks have more work than the active chain tip, and
+        // aren't too far ahead of it, so are likely to be attached soon.
+        bool fAlreadyHave = pindex->nStatus & BLOCK_HAVE_DATA;
+        bool fHasMoreOrSameWork = (ActiveTip() ? pindex->nChainWork >= ActiveTip()->nChainWork : true);
+        // Blocks that are too out-of-order needlessly limit the effectiveness of
+        // pruning, because pruning will not delete block files that contain any
+        // blocks which are too close in height to the tip.  Apply this test
+        // regardless of whether pruning is enabled; it should generally be safe to
+        // not process unrequested blocks.
+        bool fTooFarAhead{pindex->nHeight > ActiveHeight() + int(MIN_BLOCKS_TO_KEEP)};
+
+        // TODO: Decouple this function from the block download logic by removing fRequested
+        // This requires some new chain data structure to efficiently look up if a
+        // block is in a chain leading to a candidate for best tip, despite not
+        // being such a candidate itself.
+        // Note that this would break the getblockfrompeer RPC
+
+        // TODO: deal better with return value and error conditions for duplicate
+        // and unrequested blocks.
+        if (fAlreadyHave) return true;
+        if (!fRequested) {  // If we didn't ask for it:
+            if (pindex->nTx != 0) return true;    // This is a previously-processed block that was pruned
+            if (!fHasMoreOrSameWork) return true; // Don't process less-work chains
+            if (fTooFarAhead) return true;        // Block height is too high
+
+            // Protect against DoS attacks from low-work chains.
+            // If our tip is behind, a peer could try to send us
+            // low-work blocks on a fake chain that we would never
+            // request; don't process these.
+            if (pindex->nChainWork < MinimumChainWork()) return true;
+        }
+
+        const CChainParams& params{GetParams()};
+
+        if (!CheckBlock(block, state, params.GetConsensus()) ||
+            !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
+            if (Assume(state.IsInvalid())) {
+                ActiveChainstate().InvalidBlockFound(pindex, state);
+            }
+            LogError("%s: %s\n", __func__, state.ToString());
+            return false;
+        }
+
+        // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
+        // (but if it does not build on our best tip, let the SendMessages loop relay it)
+        if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
+            m_options.signals->NewPoWValidBlock(pindex, pblock);
+        }
+
+        if (fNewBlock) *fNewBlock = true;
+        try {
+            if (dbp) {
+                // Reindexing an existing file requires no write.
+                m_blockman.UpdateBlockInfo(block, pindex->nHeight, *dbp);
+                FinishAcceptBlock(block, pindex, *dbp);
+                return true;
+            }
+            pos = m_blockman.FindNextBlockPos(block, pindex->nHeight, block_size);
+        } catch (const std::runtime_error& e) {
+            return save_error(e);
+        }
+        if (pos.IsNull()) {
+            return state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
+        }
+        m_blockman.m_blockfile_being_written = pos.nFile;
     }
+
+    // Other writers are excluded until the block has been indexed. A flush
+    // can still commit the previously completed writes while we append.
+    AssertLockNotHeld(cs_main);
+    try {
+        try {
+            pos = m_blockman.WriteBlockAt(block, pos, block_size);
+        } catch (...) {
+            WITH_LOCK(GetMutex(), m_blockman.m_blockfile_being_written.reset());
+            throw;
+        }
+
+        LOCK(GetMutex());
+        m_blockman.m_blockfile_being_written.reset();
+        if (pos.IsNull()) {
+            return state.Error(strprintf("%s: Failed to write new block to disk", __func__));
+        }
+        m_blockman.RecordBlockWrite(block, pindex->nHeight, pos, block_size);
+
+        // The block or an ancestor may have been invalidated during the write.
+        if (pindex->nStatus & BLOCK_FAILED_VALID) {
+            if (fNewBlock) *fNewBlock = false;
+            return state.Invalid(BlockValidationResult::BLOCK_CACHED_INVALID, "duplicate-invalid",
+                                 strprintf("block %s was previously marked invalid", pindex->GetBlockHash().ToString()));
+        }
+        FinishAcceptBlock(block, pindex, pos);
+    } catch (const std::runtime_error& e) {
+        return save_error(e);
+    }
+    return true;
+}
+
+void ChainstateManager::FinishAcceptBlock(const CBlock& block, CBlockIndex* pindex, const FlatFilePos& pos)
+{
+    AssertLockHeld(cs_main);
+    ReceivedBlockTransactions(block, pindex, pos);
 
     // TODO: FlushStateToDisk() handles flushing of both block and chainstate
     // data, so we should move this to ChainstateManager so that we can be more
@@ -4493,8 +4536,6 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     (void)ActiveChainstate().FlushStateToDisk(flush_state_ignore, FlushStateMode::NONE);
 
     CheckBlockIndex();
-
-    return true;
 }
 
 bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked, bool* new_block)
