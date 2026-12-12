@@ -270,6 +270,7 @@ void BlockManager::AddUnlinkedBlock(CBlockIndex* block)
 void BlockManager::PruneOneBlockFile(const int fileNumber)
 {
     AssertLockHeld(cs_main);
+    assert(fileNumber != m_blockfile_being_written);
 
     for (auto& entry : m_block_index) {
         CBlockIndex* pindex = &entry.second;
@@ -316,6 +317,7 @@ void BlockManager::FindFilesToPruneManual(
 
     int count = 0;
     for (int fileNumber = 0; fileNumber < this->MaxBlockfileNum(); fileNumber++) {
+        if (fileNumber == m_blockfile_being_written) continue;
         const auto& fileinfo = m_blockfile_info[fileNumber];
         if (fileinfo.nSize == 0 || fileinfo.nHeightLast > (unsigned)last_block_can_prune || fileinfo.nHeightFirst < (unsigned)min_block_to_prune) {
             continue;
@@ -1141,16 +1143,30 @@ BlockManager::ReadRawBlockResult BlockManager::ReadRawBlock(const FlatFilePos& p
     }
 }
 
-FlatFilePos BlockManager::WriteBlock(const CBlock& block, int nHeight)
+FlatFilePos BlockManager::WriteBlock(const CBlock& block, int nHeight, UniqueLock<RecursiveMutex>* lock)
 {
     AssertLockHeld(::cs_main);
+    assert(!m_blockfile_being_written);
     const unsigned int block_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)))};
     FlatFilePos pos{FindNextBlockPos(block_size + STORAGE_HEADER_BYTES, nHeight)};
     if (pos.IsNull()) {
         LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
         return FlatFilePos();
     }
-    pos = WriteBlockAt(block, pos, block_size);
+    if (lock) {
+        // Release the file for pruning after reacquiring cs_main, even if the write throws.
+        m_blockfile_being_written = pos.nFile;
+        struct ClearOnExit {
+            std::optional<int>& file;
+            ~ClearOnExit() { file.reset(); }
+        } clear{m_blockfile_being_written};
+
+        REVERSE_LOCK(*lock, ::cs_main);
+        AssertLockNotHeld(::cs_main);
+        pos = WriteBlockAt(block, pos, block_size);
+    } else {
+        pos = WriteBlockAt(block, pos, block_size);
+    }
     if (pos.IsNull()) return {};
 
     auto& info{m_blockfile_info[pos.nFile]};

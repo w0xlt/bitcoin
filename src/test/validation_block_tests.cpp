@@ -21,6 +21,7 @@
 #include <test/util/mining.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
+#include <test/util/validation.h>
 #include <txmempool.h>
 #include <uint256.h>
 #include <util/check.h>
@@ -195,6 +196,40 @@ BOOST_AUTO_TEST_CASE(processnewblock_concurrent_duplicate)
     BOOST_CHECK_EQUAL(chainman.ActiveTip()->GetBlockHash(), block->GetHash());
     // The first block file should contain just genesis and one copy of the block.
     BOOST_CHECK_EQUAL(chainman.m_blockman.GetBlockFileInfo(0)->nBlocks, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(processnewblock_invalidation_during_write)
+{
+    // Simulate an invalidation between the initial checks and recording the
+    // block. Use the synchronous notification just before the write so the
+    // test does not depend on scheduling another thread during disk I/O.
+    struct InvalidateBlock final : CValidationInterface {
+        TestChainstateManager& m_chainman;
+        explicit InvalidateBlock(TestChainstateManager& chainman) : m_chainman{chainman} {}
+        void NewPoWValidBlock(const CBlockIndex* index, const std::shared_ptr<const CBlock>&) override
+        {
+            LOCK(m_chainman.GetMutex());
+            BlockValidationState state;
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "test-invalidation");
+            m_chainman.InvalidBlockFound(Assert(m_chainman.m_blockman.LookupBlockIndex(index->GetBlockHash())), state);
+        }
+    };
+
+    auto& chainman{static_cast<TestChainstateManager&>(*Assert(m_node.chainman))};
+    chainman.JumpOutOfIbd(); // Enable NewPoWValidBlock.
+    const auto block{GoodBlock(Params().GenesisBlock().GetHash())};
+    const auto sub{std::make_shared<InvalidateBlock>(chainman)};
+    m_node.validation_signals->RegisterSharedValidationInterface(sub);
+    bool new_block{true};
+    BOOST_CHECK(!chainman.ProcessNewBlock(block, /*force_processing=*/true, /*min_pow_checked=*/true, &new_block));
+    m_node.validation_signals->UnregisterSharedValidationInterface(sub);
+    BOOST_CHECK(!new_block);
+
+    LOCK(chainman.GetMutex());
+    const auto& index{*Assert(chainman.m_blockman.LookupBlockIndex(block->GetHash()))};
+    BOOST_CHECK(index.nStatus & BLOCK_FAILED_VALID);
+    BOOST_CHECK(!(index.nStatus & BLOCK_HAVE_DATA));
+    chainman.CheckBlockIndex();
 }
 
 BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)

@@ -283,6 +283,10 @@ private:
         return std::max(normal.file_num, assumed.file_num);
     }
 
+    //! Exclude the file being written from pruning while cs_main is released.
+    //! With two blockfile cursors this need not be the highest-numbered file.
+    std::optional<int> m_blockfile_being_written GUARDED_BY(::cs_main);
+
     /** Global flag to indicate we should check to see if there are
      *  block/undo files that should be deleted.  Set on startup
      *  or if we allocate more file space when we're in prune mode
@@ -391,11 +395,14 @@ public:
      *
      * @param[in]  block        the block to be stored
      * @param[in]  nHeight      the height of the block
+     * @param[in]  lock         if provided, release this lock on cs_main during the write.
+     *                          The caller must serialize writers and hold cs_main exactly once.
      *
      * @returns in case of success, the position to which the block was written to
      *          in case of an error, an empty FlatFilePos
      */
-    FlatFilePos WriteBlock(const CBlock& block, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    FlatFilePos WriteBlock(const CBlock& block, int nHeight, UniqueLock<RecursiveMutex>* lock = nullptr)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Update blockfile info while processing a block during reindex. The block must be available on disk.
      *

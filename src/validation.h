@@ -1302,7 +1302,9 @@ public:
 
     /**
      * Sufficiently validate a block for disk storage (and store on disk).
+     * Keep m_block_write_mutex held while releasing cs_main to write the block.
      *
+     * @param[in]   lock            The caller's only lock on cs_main.
      * @param[in]   pblock          The block we want to process.
      * @param[in]   fRequested      Whether we requested this block from a
      *                              peer.
@@ -1319,7 +1321,15 @@ public:
      *
      * @returns   False if the block or header is invalid, or if saving to disk fails (likely a fatal error); true otherwise.
      */
-    bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
+    bool AcceptBlock(
+        UniqueLock<RecursiveMutex>& lock,
+        const std::shared_ptr<const CBlock>& pblock,
+        BlockValidationState& state,
+        CBlockIndex** ppindex,
+        bool fRequested,
+        const FlatFilePos* dbp,
+        bool* fNewBlock,
+        bool min_pow_checked)
         EXCLUSIVE_LOCKS_REQUIRED(m_block_write_mutex, cs_main);
 
     void ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

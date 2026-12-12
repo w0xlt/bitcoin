@@ -11,6 +11,7 @@
 #include <node/kernel_notifications.h>
 #include <script/solver.h>
 #include <primitives/block.h>
+#include <sync.h>
 #include <util/chaintype.h>
 #include <util/fs.h>
 #include <validation.h>
@@ -64,7 +65,15 @@ BOOST_AUTO_TEST_CASE(blockmanager_find_block_pos)
 
 BOOST_AUTO_TEST_CASE(blockmanager_write_failure)
 {
-    kernel::Notifications notifications;
+    struct TestNotifications final : kernel::Notifications {
+        bool m_failed{false};
+        void fatalError(const bilingual_str&) override
+        {
+            // Called synchronously from the failed write.
+            AssertLockNotHeld(::cs_main);
+            m_failed = true;
+        }
+    } notifications;
     BlockManager blockman{*Assert(m_node.shutdown_signal), {
         .chainparams = Params(),
         .blocks_dir = m_args.GetBlocksDirPath(),
@@ -75,14 +84,16 @@ BOOST_AUTO_TEST_CASE(blockmanager_write_failure)
     // Make opening the block file for writing fail, even when running as root.
     const auto path{blockman.GetBlockPosFilename({0, 0})};
     BOOST_REQUIRE(fs::create_directory(path));
-    LOCK(::cs_main);
-    BOOST_CHECK(blockman.WriteBlock(Params().GenesisBlock(), 0).IsNull());
+    WAIT_LOCK(::cs_main, lock);
+    BOOST_CHECK(blockman.WriteBlock(Params().GenesisBlock(), 0, &lock).IsNull());
+    BOOST_CHECK(notifications.m_failed);
+    BOOST_CHECK(lock.owns_lock());
     BOOST_CHECK_EQUAL(blockman.GetBlockFileInfo(0)->nBlocks, 0U);
     BOOST_CHECK_EQUAL(blockman.CalculateCurrentUsage(), 0U);
 
     // The failed write should not have consumed any space in the file.
     BOOST_REQUIRE(fs::remove(path));
-    BOOST_CHECK_EQUAL(blockman.WriteBlock(Params().GenesisBlock(), 0).nPos, STORAGE_HEADER_BYTES);
+    BOOST_CHECK_EQUAL(blockman.WriteBlock(Params().GenesisBlock(), 0, &lock).nPos, STORAGE_HEADER_BYTES);
 }
 
 BOOST_FIXTURE_TEST_CASE(blockmanager_scan_unlink_already_pruned_files, TestChain100Setup)

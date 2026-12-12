@@ -2818,7 +2818,9 @@ bool Chainstate::FlushStateToDisk(
                     setFilesToPrune,
                     std::min(last_prune, nManualPruneHeight),
                     *this);
-            } else {
+            } else if (!m_blockman.m_blockfile_being_written) {
+                // Leave automatic pruning pending until the file size includes
+                // the block being written and the file can be pruned again.
                 LOG_TIME_MILLIS_WITH_CATEGORY("find files to prune", BCLog::BENCH);
 
                 m_blockman.FindFilesToPrune(setFilesToPrune, last_prune, *this, m_chainman);
@@ -4387,7 +4389,15 @@ void ChainstateManager::ReportHeadersPresync(int64_t height, int64_t timestamp)
 }
 
 /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
-bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
+bool ChainstateManager::AcceptBlock(
+    UniqueLock<RecursiveMutex>& lock,
+    const std::shared_ptr<const CBlock>& pblock,
+    BlockValidationState& state,
+    CBlockIndex** ppindex,
+    bool fRequested,
+    const FlatFilePos* dbp,
+    bool* fNewBlock,
+    bool min_pow_checked)
 {
     const CBlock& block = *pblock;
 
@@ -4463,10 +4473,17 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
             blockPos = *dbp;
             m_blockman.UpdateBlockInfo(block, pindex->nHeight, blockPos);
         } else {
-            blockPos = m_blockman.WriteBlock(block, pindex->nHeight);
+            blockPos = m_blockman.WriteBlock(block, pindex->nHeight, &lock);
             if (blockPos.IsNull()) {
                 state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
                 return false;
+            }
+            // The block or an ancestor may have been invalidated while WriteBlock
+            // released cs_main. Reject it as AcceptBlockHeader would now.
+            if (pindex->nStatus & BLOCK_FAILED_VALID) {
+                if (fNewBlock) *fNewBlock = false;
+                return state.Invalid(BlockValidationResult::BLOCK_CACHED_INVALID, "duplicate-invalid",
+                                     strprintf("block %s was previously marked invalid", pindex->GetBlockHash().ToString()));
             }
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
@@ -4508,7 +4525,7 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         LOCK(m_block_write_mutex);
         // CheckBlock() does not support multi-threaded block validation because CBlock::fChecked can cause data race.
         // Therefore, the following critical section must include the CheckBlock() call as well.
-        LOCK(cs_main);
+        WAIT_LOCK(GetMutex(), lock);
 
         // Skipping AcceptBlock() for CheckBlock() failures means that we will never mark a block as invalid if
         // CheckBlock() fails.  This is protective against consensus failure if there are any unknown forms of block
@@ -4518,7 +4535,7 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         bool ret = CheckBlock(*block, state, GetConsensus());
         if (ret) {
             // Store to disk
-            ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block, min_pow_checked);
+            ret = AcceptBlock(lock, block, state, &pindex, force_processing, nullptr, new_block, min_pow_checked);
         }
         if (!ret) {
             if (m_options.signals) {
@@ -5122,7 +5139,7 @@ void ChainstateManager::LoadExternalBlockFile(
 
                 {
                     LOCK(m_block_write_mutex);
-                    LOCK(cs_main);
+                    WAIT_LOCK(GetMutex(), lock);
                     // detect out of order blocks, and store them for later
                     if (hash != params.GetConsensus().hashGenesisBlock && !m_blockman.LookupBlockIndex(header.hashPrevBlock)) {
                         LogDebug(BCLog::REINDEX, "%s: Out of order block %s, parent %s not known\n", __func__, hash.ToString(),
@@ -5143,7 +5160,7 @@ void ChainstateManager::LoadExternalBlockFile(
                         nRewind = blkdat.GetPos();
 
                         BlockValidationState state;
-                        if (AcceptBlock(pblock, state, nullptr, true, dbp, nullptr, true)) {
+                        if (AcceptBlock(lock, pblock, state, nullptr, true, dbp, nullptr, true)) {
                             nLoaded++;
                         }
                         if (state.IsError()) {
@@ -5200,9 +5217,9 @@ void ChainstateManager::LoadExternalBlockFile(
                             const auto& block_hash{pblockrecursive->GetHash()};
                             LogDebug(BCLog::REINDEX, "%s: Processing out of order child %s of %s", __func__, block_hash.ToString(), head.ToString());
                             LOCK(m_block_write_mutex);
-                            LOCK(cs_main);
+                            WAIT_LOCK(GetMutex(), lock);
                             BlockValidationState dummy;
-                            if (AcceptBlock(pblockrecursive, dummy, nullptr, true, &it->second, nullptr, true)) {
+                            if (AcceptBlock(lock, pblockrecursive, dummy, nullptr, true, &it->second, nullptr, true)) {
                                 nLoaded++;
                                 queue.push_back(block_hash);
                             }
