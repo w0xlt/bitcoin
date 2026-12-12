@@ -1154,6 +1154,11 @@ FlatFilePos BlockManager::WriteBlock(const CBlock& block, int nHeight)
         LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
         return FlatFilePos();
     }
+    return WriteBlockAt(block, pos, block_size);
+}
+
+FlatFilePos BlockManager::WriteBlockAt(const CBlock& block, FlatFilePos pos, unsigned int block_size) const
+{
     AutoFile file{OpenBlockFile(pos, /*fReadOnly=*/false)};
     if (file.IsNull()) {
         LogError("OpenBlockFile failed for %s while writing block", pos.ToString());
