@@ -213,18 +213,17 @@ private:
     [[nodiscard]] bool FlushUndoFile(int block_file, bool finalize = false);
 
     /**
-     * Helper function performing various preparations before a block can be saved to disk:
-     * Returns the correct position for the block to be saved, which may be in the current or a new
-     * block file depending on nAddSize. May flush the previous blockfile to disk if full and
-     * allocate additional disk space. WriteBlock updates the file statistics after the write.
-     *
-     * The nAddSize argument passed to this function should include not just the size of the serialized CBlock, but also the size of
-     * separator fields (STORAGE_HEADER_BYTES).
+     * Choose a position for the storage header and set block_size to the serialized
+     * block size excluding the header. May flush the previous file and allocate
+     * additional disk space. RecordBlockWrite updates the file statistics after the write.
      */
-    [[nodiscard]] FlatFilePos FindNextBlockPos(uint64_t nAddSize, unsigned int nHeight) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    [[nodiscard]] FlatFilePos FindNextBlockPos(const CBlock& block, unsigned int nHeight, unsigned int& block_size) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Write the storage header and block at pos, returning the position of the block data. */
     [[nodiscard]] FlatFilePos WriteBlockAt(const CBlock& block, FlatFilePos pos, unsigned int block_size) const;
+
+    /** Update the file statistics using the data position returned by WriteBlockAt. */
+    void RecordBlockWrite(const CBlock& block, int height, const FlatFilePos& pos, unsigned int block_size) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     [[nodiscard]] bool FlushChainstateBlockFile(int tip_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     [[nodiscard]] bool FindUndoPos(BlockValidationState& state, int nFile, FlatFilePos& pos, uint64_t nAddSize) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

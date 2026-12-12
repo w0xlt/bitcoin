@@ -847,9 +847,11 @@ fs::path BlockManager::GetBlockPosFilename(const FlatFilePos& pos) const
     return m_block_file_seq.FileName(pos);
 }
 
-FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeight)
+FlatFilePos BlockManager::FindNextBlockPos(const CBlock& block, unsigned int nHeight, unsigned int& block_size)
 {
     AssertLockHeld(::cs_main);
+    block_size = static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)));
+    const uint64_t nAddSize{block_size + STORAGE_HEADER_BYTES};
     const BlockfileType chain_type = BlockfileTypeForHeight(nHeight);
 
     if (!m_blockfile_cursors[chain_type]) {
@@ -922,6 +924,7 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
     bool out_of_space;
     uint64_t bytes_allocated{m_block_file_seq.Allocate(pos, nAddSize, out_of_space)};
     if (out_of_space) {
+        LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
         m_opts.notifications.fatalError(_("Disk space is too low!"));
         return {};
     }
@@ -1144,19 +1147,11 @@ BlockManager::ReadRawBlockResult BlockManager::ReadRawBlock(const FlatFilePos& p
 FlatFilePos BlockManager::WriteBlock(const CBlock& block, int nHeight)
 {
     AssertLockHeld(::cs_main);
-    const unsigned int block_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)))};
-    FlatFilePos pos{FindNextBlockPos(block_size + STORAGE_HEADER_BYTES, nHeight)};
-    if (pos.IsNull()) {
-        LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
-        return FlatFilePos();
-    }
-    pos = WriteBlockAt(block, pos, block_size);
+    unsigned int block_size;
+    FlatFilePos pos{FindNextBlockPos(block, nHeight, block_size)};
     if (pos.IsNull()) return {};
-
-    auto& info{m_blockfile_info[pos.nFile]};
-    info.AddBlock(nHeight, block.GetBlockTime());
-    info.nSize = pos.nPos + block_size;
-    m_dirty_fileinfo.insert(pos.nFile);
+    pos = WriteBlockAt(block, pos, block_size);
+    if (!pos.IsNull()) RecordBlockWrite(block, nHeight, pos, block_size);
     return pos;
 }
 
@@ -1185,6 +1180,15 @@ FlatFilePos BlockManager::WriteBlockAt(const CBlock& block, FlatFilePos pos, uns
     }
 
     return pos;
+}
+
+void BlockManager::RecordBlockWrite(const CBlock& block, int height, const FlatFilePos& pos, unsigned int block_size)
+{
+    AssertLockHeld(::cs_main);
+    auto& info{m_blockfile_info[pos.nFile]};
+    info.AddBlock(height, block.GetBlockTime());
+    info.nSize = pos.nPos + block_size;
+    m_dirty_fileinfo.insert(pos.nFile);
 }
 
 static auto InitBlocksdirXorKey(const BlockManager::Options& opts)
