@@ -173,10 +173,10 @@ BOOST_FIXTURE_TEST_CASE(index_unclean_shutdown, TestChain100Setup)
 
                 new_block = std::make_shared<CBlock>(block);
 
-                LOCK(cs_main);
                 BlockValidationState state;
-                BOOST_CHECK(CheckBlock(block, state, params.GetConsensus()));
+                BOOST_CHECK(WITH_LOCK(m_node.chainman->GetMutex(), return CheckBlock(block, state, params.GetConsensus())));
                 BOOST_CHECK(m_node.chainman->AcceptBlock(new_block, state, &new_block_index, true, nullptr, nullptr, true));
+                LOCK(m_node.chainman->GetMutex());
                 CCoinsViewCache view(&chainstate.CoinsTip());
                 BOOST_CHECK(chainstate.ConnectBlock(block, state, new_block_index, view));
             }
