@@ -4393,7 +4393,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     const CBlock& block = *pblock;
 
     if (fNewBlock) *fNewBlock = false;
-    LOCK(cs_main);
+    WAIT_LOCK(cs_main, lock);
 
     CBlockIndex *pindexDummy = nullptr;
     CBlockIndex *&pindex = ppindex ? *ppindex : pindexDummy;
@@ -4463,10 +4463,37 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
             blockPos = *dbp;
             m_blockman.UpdateBlockInfo(block, pindex->nHeight, blockPos);
         } else {
-            blockPos = m_blockman.WriteBlock(block, pindex->nHeight);
-            if (blockPos.IsNull()) {
+            const unsigned int block_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)))};
+            const FlatFilePos pos{m_blockman.BeginBlockWrite(block_size, pindex->nHeight, block.GetBlockTime())};
+            if (pos.IsNull()) {
                 state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
                 return false;
+            }
+            try {
+                // No other block is written to this position, so cs_main is
+                // not needed while writing the block to the block file.
+                REVERSE_LOCK(lock, cs_main);
+                blockPos = m_blockman.WriteBlockAt(block, block_size, pos);
+            } catch (...) {
+                m_blockman.EndBlockWrite(pos);
+                throw;
+            }
+            m_blockman.EndBlockWrite(pos);
+            if (blockPos.IsNull()) {
+                state.Error(strprintf("%s: Failed to write new block to disk", __func__));
+                return false;
+            }
+            // The checks above were done before cs_main was released. Check
+            // again that the block was not marked invalid, or stored by
+            // another thread, while it was being written.
+            if (pindex->nStatus & BLOCK_FAILED_VALID) {
+                if (fNewBlock) *fNewBlock = false;
+                return state.Invalid(BlockValidationResult::BLOCK_CACHED_INVALID, "duplicate-invalid",
+                                     strprintf("block %s was marked invalid while it was written to disk", pindex->GetBlockHash().ToString()));
+            }
+            if (pindex->nStatus & BLOCK_HAVE_DATA) {
+                if (fNewBlock) *fNewBlock = false;
+                return true;
             }
         }
         ReceivedBlockTransactions(block, pindex, blockPos);

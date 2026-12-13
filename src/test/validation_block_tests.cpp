@@ -8,6 +8,7 @@
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <flatfile.h>
 #include <node/block_template_manager.h>
 #include <node/blockstorage.h>
 #include <node/miner.h>
@@ -31,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <thread>
@@ -228,6 +230,97 @@ BOOST_AUTO_TEST_CASE(processnewblock_signals_ordering)
 
     LOCK(cs_main);
     BOOST_CHECK_EQUAL(sub->m_expected_tip, m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+}
+
+//! AcceptBlock() sends the NewPoWValidBlock notification after it checked a
+//! block and before it writes the block to disk. This is used to change the
+//! block index entry of the block between the checks and the write, which has
+//! the same effect as another thread changing it while cs_main is not held for
+//! the write.
+struct BlockWriteSubscriber final : public CValidationInterface {
+    const std::function<void(const CBlockIndex&)> m_before_write;
+
+    explicit BlockWriteSubscriber(std::function<void(const CBlockIndex&)> before_write) : m_before_write{std::move(before_write)} {}
+
+    void NewPoWValidBlock(const CBlockIndex* pindex, const std::shared_ptr<const CBlock>& block) override
+    {
+        m_before_write(*pindex);
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(acceptblock_stored_during_write, TestChain100Setup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    const auto block{std::make_shared<const CBlock>(CreateBlock({}, CScript{} << OP_TRUE))};
+
+    // Store the block while it is being accepted
+    FlatFilePos stored_pos;
+    const auto sub{std::make_shared<BlockWriteSubscriber>([&](const CBlockIndex& index) {
+        LOCK(cs_main);
+        CBlockIndex* pindex{chainman.m_blockman.LookupBlockIndex(index.GetBlockHash())};
+        stored_pos = chainman.m_blockman.WriteBlock(*block, pindex->nHeight);
+        chainman.ReceivedBlockTransactions(*block, pindex, stored_pos);
+    })};
+    m_node.validation_signals->RegisterSharedValidationInterface(sub);
+
+    BlockValidationState state;
+    CBlockIndex* pindex{nullptr};
+    bool new_block{true};
+    BOOST_CHECK(chainman.AcceptBlock(block, state, &pindex, /*fRequested=*/true, /*dbp=*/nullptr, &new_block, /*min_pow_checked=*/true));
+    m_node.validation_signals->UnregisterSharedValidationInterface(sub);
+
+    // The block is not new, and the block index still points to the block
+    // that was stored first.
+    BOOST_REQUIRE(!stored_pos.IsNull());
+    BOOST_CHECK(state.IsValid());
+    BOOST_CHECK(!new_block);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(pindex->GetBlockPos() == stored_pos);
+    }
+    chainman.CheckBlockIndex();
+
+    // The block can be connected
+    BOOST_CHECK(chainman.ProcessNewBlock(block, /*force_processing=*/true, /*min_pow_checked=*/true, &new_block));
+    BOOST_CHECK(!new_block);
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return chainman.ActiveTip()), pindex);
+}
+
+BOOST_FIXTURE_TEST_CASE(acceptblock_invalidated_during_write, TestChain100Setup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    const auto block{std::make_shared<const CBlock>(CreateBlock({}, CScript{} << OP_TRUE))};
+    const CBlockIndex* tip{WITH_LOCK(cs_main, return chainman.ActiveTip())};
+
+    // Mark the block as invalid while it is being accepted
+    bool invalidated{false};
+    const auto sub{std::make_shared<BlockWriteSubscriber>([&](const CBlockIndex& index) {
+        LOCK(cs_main);
+        chainman.m_blockman.LookupBlockIndex(index.GetBlockHash())->nStatus |= BLOCK_FAILED_VALID;
+        chainman.RecalculateBestHeader();
+        invalidated = true;
+    })};
+    m_node.validation_signals->RegisterSharedValidationInterface(sub);
+
+    BlockValidationState state;
+    CBlockIndex* pindex{nullptr};
+    bool new_block{true};
+    BOOST_CHECK(!chainman.AcceptBlock(block, state, &pindex, /*fRequested=*/true, /*dbp=*/nullptr, &new_block, /*min_pow_checked=*/true));
+    m_node.validation_signals->UnregisterSharedValidationInterface(sub);
+
+    // The block is rejected like a block that is already known to be invalid,
+    // and is not marked as stored.
+    BOOST_REQUIRE(invalidated);
+    BOOST_CHECK(state.GetResult() == BlockValidationResult::BLOCK_CACHED_INVALID);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "duplicate-invalid");
+    BOOST_CHECK(!new_block);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(!(pindex->nStatus & BLOCK_HAVE_DATA));
+        BOOST_CHECK_EQUAL(pindex->nTx, 0U);
+        BOOST_CHECK_EQUAL(chainman.ActiveTip(), tip);
+    }
+    chainman.CheckBlockIndex();
 }
 
 /**

@@ -1296,6 +1296,8 @@ public:
     /**
      * Sufficiently validate a block for disk storage (and store on disk).
      *
+     * cs_main is not held while the block is written to disk.
+     *
      * @param[in]   pblock          The block we want to process.
      * @param[in]   fRequested      Whether we requested this block from a
      *                              peer.
