@@ -101,6 +101,92 @@ BOOST_FIXTURE_TEST_CASE(blockmanager_scan_unlink_already_pruned_files, TestChain
     BOOST_CHECK(!blockman.OpenBlockFile(new_pos, true).IsNull());
 }
 
+BOOST_FIXTURE_TEST_CASE(blockmanager_write_block_without_cs_main, TestChain100Setup)
+{
+    auto& blockman{m_node.chainman->m_blockman};
+    const CBlock block1{CreateBlock({}, CScript{} << OP_1)};
+    const CBlock block2{CreateBlock({}, CScript{} << OP_2)};
+    const unsigned int block1_size{static_cast<unsigned int>(::GetSerializeSize(TX_WITH_WITNESS(block1)))};
+    const unsigned int block2_size{static_cast<unsigned int>(::GetSerializeSize(TX_WITH_WITNESS(block2)))};
+
+    // Only finding the positions of the blocks requires cs_main
+    FlatFilePos pos1, pos2;
+    {
+        LOCK(::cs_main);
+        const uint64_t usage{blockman.CalculateCurrentUsage()};
+        pos1 = blockman.BeginBlockWrite(block1_size, /*nHeight=*/101, block1.GetBlockTime());
+        pos2 = blockman.BeginBlockWrite(block2_size, /*nHeight=*/101, block2.GetBlockTime());
+        BOOST_REQUIRE(!pos1.IsNull());
+        BOOST_REQUIRE(!pos2.IsNull());
+        // The positions do not overlap and the block file statistics are already updated
+        BOOST_CHECK_EQUAL(pos2.nFile, pos1.nFile);
+        BOOST_CHECK_EQUAL(pos2.nPos, pos1.nPos + STORAGE_HEADER_BYTES + block1_size);
+        BOOST_CHECK_EQUAL(blockman.CalculateCurrentUsage(), usage + block1_size + block2_size + 2 * STORAGE_HEADER_BYTES);
+    }
+
+    // The blocks can be written in any order
+    const FlatFilePos data_pos2{blockman.WriteBlockAt(block2, block2_size, pos2)};
+    const FlatFilePos data_pos1{blockman.WriteBlockAt(block1, block1_size, pos1)};
+    BOOST_CHECK_EQUAL(data_pos1.nPos, pos1.nPos + STORAGE_HEADER_BYTES);
+    BOOST_CHECK_EQUAL(data_pos2.nPos, pos2.nPos + STORAGE_HEADER_BYTES);
+    {
+        LOCK(::cs_main);
+        blockman.EndBlockWrite(pos2);
+        blockman.EndBlockWrite(pos1);
+    }
+
+    CBlock read_block;
+    BOOST_CHECK(blockman.ReadBlock(read_block, data_pos1, block1.GetHash()));
+    BOOST_CHECK(blockman.ReadBlock(read_block, data_pos2, block2.GetHash()));
+}
+
+struct PruneTestChain100Setup : public TestChain100Setup {
+    PruneTestChain100Setup() : TestChain100Setup{ChainType::REGTEST, {.extra_args = {"-prune=1"}}} {}
+};
+
+BOOST_FIXTURE_TEST_CASE(blockmanager_block_write_prevents_pruning, PruneTestChain100Setup)
+{
+    auto& chainman{*Assert(m_node.chainman)};
+    auto& blockman{chainman.m_blockman};
+    const auto block_file_exists{[&](int file_number) {
+        return !blockman.OpenBlockFile(FlatFilePos{file_number, 0}, /*fReadOnly=*/true).IsNull();
+    }};
+
+    // Begin to write a block to a second block file
+    const CBlock block{CreateBlock({}, CScript{} << OP_1)};
+    const unsigned int block_size{static_cast<unsigned int>(::GetSerializeSize(TX_WITH_WITNESS(block)))};
+    const int block_height{WITH_LOCK(::cs_main, return chainman.ActiveHeight()) + 1};
+    FlatFilePos pos;
+    {
+        LOCK(::cs_main);
+        blockman.GetBlockFileInfo(0)->nSize = MAX_BLOCKFILE_SIZE;
+        pos = blockman.BeginBlockWrite(block_size, block_height, block.GetBlockTime());
+        BOOST_REQUIRE_EQUAL(pos.nFile, 1);
+        blockman.GetBlockFileInfo(1)->nSize = MAX_BLOCKFILE_SIZE;
+    }
+
+    // Extend the chain in a third block file, until all blocks in the first
+    // two block files can be pruned.
+    mineBlocks(MIN_BLOCKS_TO_KEEP + 1);
+    const int prune_height{WITH_LOCK(::cs_main, return chainman.ActiveHeight()) - static_cast<int>(MIN_BLOCKS_TO_KEEP)};
+    BOOST_REQUIRE_EQUAL(prune_height, block_height);
+
+    // The second block file is not pruned while the block is being written to it
+    PruneBlockFilesManual(chainman.ActiveChainstate(), prune_height);
+    BOOST_CHECK(!block_file_exists(0));
+    BOOST_CHECK(block_file_exists(1));
+
+    const FlatFilePos data_pos{blockman.WriteBlockAt(block, block_size, pos)};
+    WITH_LOCK(::cs_main, blockman.EndBlockWrite(pos));
+    CBlock read_block;
+    BOOST_CHECK(blockman.ReadBlock(read_block, data_pos, block.GetHash()));
+
+    // The second block file is pruned after the write has finished
+    PruneBlockFilesManual(chainman.ActiveChainstate(), prune_height);
+    BOOST_CHECK(!block_file_exists(1));
+    BOOST_CHECK(block_file_exists(2));
+}
+
 BOOST_FIXTURE_TEST_CASE(blockmanager_block_data_availability, TestChain100Setup)
 {
     // The goal of the function is to return the first not pruned block in the range [upper_block, lower_block].

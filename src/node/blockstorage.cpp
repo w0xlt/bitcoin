@@ -321,6 +321,11 @@ void BlockManager::FindFilesToPruneManual(
             continue;
         }
 
+        // don't prune files that a block is still being written to
+        if (m_blockfiles_pending_write.contains(fileNumber)) {
+            continue;
+        }
+
         PruneOneBlockFile(fileNumber);
         setFilesToPrune.insert(fileNumber);
         count++;
@@ -393,6 +398,11 @@ void BlockManager::FindFilesToPrune(
             // don't prune files that could have a block that's not within the allowable
             // prune range for the chain being pruned.
             if (fileinfo.nHeightLast > (unsigned)last_block_can_prune || fileinfo.nHeightFirst < (unsigned)min_block_to_prune) {
+                continue;
+            }
+
+            // don't prune files that a block is still being written to
+            if (m_blockfiles_pending_write.contains(fileNumber)) {
                 continue;
             }
 
@@ -1182,6 +1192,34 @@ FlatFilePos BlockManager::WriteBlockAt(const CBlock& block, unsigned int block_s
     }
 
     return pos;
+}
+
+FlatFilePos BlockManager::BeginBlockWrite(unsigned int block_size, int nHeight, uint64_t nTime)
+{
+    AssertLockHeld(::cs_main);
+    const FlatFilePos pos{FindNextBlockPos(block_size + STORAGE_HEADER_BYTES, nHeight, nTime)};
+    if (pos.IsNull()) {
+        LogError("FindNextBlockPos failed for %s while writing block", pos.ToString());
+        return FlatFilePos();
+    }
+    m_blockfiles_pending_write.insert(pos.nFile);
+    return pos;
+}
+
+void BlockManager::EndBlockWrite(const FlatFilePos& pos)
+{
+    AssertLockHeld(::cs_main);
+    const auto it{m_blockfiles_pending_write.find(pos.nFile)};
+    assert(it != m_blockfiles_pending_write.end());
+    m_blockfiles_pending_write.erase(it);
+
+    // A block file is flushed for the last time when a block is stored in the
+    // next file for the first time. If this happened while the block was being
+    // written, the block may not have been part of that flush, so repeat it.
+    const bool is_last_file{std::ranges::any_of(m_blockfile_cursors, [&](const auto& cursor) { return cursor && cursor->file_num == pos.nFile; })};
+    if (!is_last_file && !FlushBlockFile(pos.nFile, /*fFinalize=*/true, /*finalize_undo=*/false)) {
+        LogWarning("Failed to flush block file %05i after writing a block to it", pos.nFile);
+    }
 }
 
 static auto InitBlocksdirXorKey(const BlockManager::Options& opts)

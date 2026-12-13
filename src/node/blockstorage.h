@@ -297,6 +297,13 @@ private:
      */
     std::unordered_map<std::string, PruneLockInfo> m_prune_locks GUARDED_BY(::cs_main);
 
+    /**
+     * Numbers of the block files that a block is being written to, between
+     * BeginBlockWrite() and EndBlockWrite(). There is one entry per block.
+     * These files must not be pruned.
+     */
+    std::multiset<int> m_blockfiles_pending_write GUARDED_BY(::cs_main);
+
     BlockfileType BlockfileTypeForHeight(int height);
 
     const kernel::BlockManagerOpts m_opts;
@@ -406,6 +413,27 @@ public:
      *          in case of an error, an empty FlatFilePos
      */
     FlatFilePos WriteBlockAt(const CBlock& block, unsigned int block_size, FlatFilePos pos) const;
+
+    /** Find a position on disk for a block and update the block file statistics, without writing the block.
+     *
+     * The block can then be written to the returned position with WriteBlockAt(),
+     * without holding cs_main. The block file is not pruned in the meantime.
+     * EndBlockWrite() must be called once the write has finished.
+     *
+     * @param[in]  block_size   the serialized size of the block
+     * @param[in]  nHeight      the height of the block
+     * @param[in]  nTime        the time of the block
+     *
+     * @returns in case of success, the position at which the storage header of the block is to be written
+     *          in case of an error, an empty FlatFilePos
+     */
+    [[nodiscard]] FlatFilePos BeginBlockWrite(unsigned int block_size, int nHeight, uint64_t nTime) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    /** Mark the write of a block as finished, regardless of whether it succeeded.
+     *
+     * @param[in]  pos          the position returned by BeginBlockWrite()
+     */
+    void EndBlockWrite(const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Update blockfile info while processing a block during reindex. The block must be available on disk.
      *
