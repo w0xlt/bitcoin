@@ -393,6 +393,20 @@ public:
      */
     FlatFilePos WriteBlock(const CBlock& block, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+    /** Write a block to a position on disk that was previously found for it.
+     *
+     * This only writes to the block file and does not access any block file
+     * statistics, so it does not require cs_main.
+     *
+     * @param[in]  block        the block to be stored
+     * @param[in]  block_size   the serialized size of the block
+     * @param[in]  pos          the position at which the storage header of the block is written
+     *
+     * @returns in case of success, the position to which the block was written to
+     *          in case of an error, an empty FlatFilePos
+     */
+    FlatFilePos WriteBlockAt(const CBlock& block, unsigned int block_size, FlatFilePos pos) const;
+
     /** Update blockfile info while processing a block during reindex. The block must be available on disk.
      *
      * @param[in]  block        the block being processed
